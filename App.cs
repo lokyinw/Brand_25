@@ -39,7 +39,7 @@ namespace Brand_25
             btnData1b.LargeImage = LoadEmbeddedImage("Brand_25.Resources.Images.Grid_Toggle_Bubble_32.png");
             btnData1c.LargeImage = LoadEmbeddedImage("Brand_25.Resources.Images.Grid_Trim_Extend_32.png");
             btnData1a.ToolTip = "Copy the status of the grids (gridline visibility, gridline extent and bubble visibility) from active view to views selected.\nNote: There is a built-in function in Revit called 'Propagate Extents' in the contextual menu of grids";
-            btnData1b.ToolTip = "Toggle Grid Bubble by user. A detail line as fence line is needed.";
+            btnData1b.ToolTip = "Box-select grid ends to toggle their bubbles. Right-click > Cancel or Esc to finish.";
             btnData1c.ToolTip = "Trim or Extend grid lines to a detail line created by user.";
             panel1.AddItem(btnData1a);
             panel1.AddItem(btnData1b);
