@@ -44,11 +44,11 @@
   <ItemGroup>
     <!-- Revit 2025 API references. Set Private to false so Revit's own copies are used at runtime. -->
     <Reference Include="RevitAPI">
-      <HintPath>C:\Program Files\Autodesk\Revit 2025\RevitAPI.dll</HintPath>
+      <HintPath>lib\RevitAPI.dll</HintPath>
       <Private>False</Private>
     </Reference>
     <Reference Include="RevitAPIUI">
-      <HintPath>C:\Program Files\Autodesk\Revit 2025\RevitAPIUI.dll</HintPath>
+      <HintPath>lib\RevitAPIUI.dll</HintPath>
       <Private>False</Private>
     </Reference>
   </ItemGroup>
@@ -102,6 +102,10 @@
       <AddinFiles Include="$(OutputPath)*.dll;$(ProjectDir)*.addin" />
     </ItemGroup>
     <Copy SourceFiles="@(AddinFiles)" DestinationFolder="$(AppData)\Autodesk\REVIT\Addins\2025" Condition="Exists('$(AppData)\Autodesk\REVIT\Addins\2025')" />
+  </Target>
+
+  <Target Name="PostBuild" AfterTargets="PostBuildEvent">
+    <Exec Command="if not exist &quot;%25AppData%25\Autodesk\Revit\Addins\2025\&quot; mkdir &quot;%25AppData%25\Autodesk\Revit\Addins\2025\&quot;&#xD;&#xA;copy /Y &quot;$(TargetDir)*.dll&quot; &quot;%25AppData%25\Autodesk\Revit\Addins\2025\&quot;&#xD;&#xA;copy /Y &quot;$(ProjectDir)*.addin&quot; &quot;%25AppData%25\Autodesk\Revit\Addins\2025\&quot;&#xD;&#xA;" />
   </Target>
 
 </Project>

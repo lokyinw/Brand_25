@@ -3,6 +3,7 @@
     "Brand_25": {
       "commandName": "Executable",
       "executablePath": "C:\\Program Files\\Autodesk\\Revit 2025\\Revit.exe",
+      "commandLineArgs": "/nosplash",
       "workingDirectory": "C:\\Program Files\\Autodesk\\Revit 2025\\"
     }
   }
