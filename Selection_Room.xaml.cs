@@ -23,21 +23,32 @@ namespace Brand_25
         public Selection_Room(List<Room> rooms, Phase currentPhase, DesignOption currentDesignOption, string credit = "Selection_Room Default")
             : this(rooms, credit, viewModel =>
                 IsInPhase(viewModel, currentPhase) &&
-                viewModel.DesignOptionName == (currentDesignOption?.Name ?? "Main Model"))
+                viewModel.DesignOptionName == (currentDesignOption?.Name ?? "Main Model"), null)
+        {
+        }
+
+        // Pre-select every room of the current phase that is not greyed out. The caller has
+        // already narrowed the list to the rooms in scope (Room_CreateIntElev), so no
+        // design option test is made here. Rooms not on planLevelId are shown greyed out
+        // and cannot be selected.
+        public Selection_Room(List<Room> rooms, Phase currentPhase, ElementId planLevelId, string credit = "Selection_Room Default")
+            : this(rooms, credit, viewModel => IsInPhase(viewModel, currentPhase), planLevelId)
         {
         }
 
         // Pre-select rooms of the current phase that sit in the main model OR in any of the
         // design options the view shows (visibleDesignOptionIds can span several option sets).
         // Matched by element id rather than by name, because option names can repeat across sets.
-        public Selection_Room(List<Room> rooms, Phase currentPhase, ISet<ElementId> visibleDesignOptionIds, string credit = "Selection_Room Default")
+        // planLevelId (optional): rooms not on that level are shown greyed out and cannot be selected.
+        public Selection_Room(List<Room> rooms, Phase currentPhase, ISet<ElementId> visibleDesignOptionIds, string credit = "Selection_Room Default",
+            ElementId planLevelId = null)
             : this(rooms, credit, viewModel =>
             {
                 if (!IsInPhase(viewModel, currentPhase)) return false;
                 DesignOption roomOption = viewModel.Room.DesignOption;   // null = main model
                 return roomOption == null ||
                        (visibleDesignOptionIds != null && visibleDesignOptionIds.Contains(roomOption.Id));
-            })
+            }, planLevelId)
         {
         }
 
@@ -47,7 +58,7 @@ namespace Brand_25
                    viewModel.PhaseName == currentPhase.Name;
         }
 
-        private Selection_Room(List<Room> rooms, string credit, Func<VM_Room, bool> shouldPreselect)
+        private Selection_Room(List<Room> rooms, string credit, Func<VM_Room, bool> shouldPreselect, ElementId planLevelId)
         {
             _credit = credit;
             InitializeComponent();
@@ -55,7 +66,7 @@ namespace Brand_25
             TitleText.Text = "Select Rooms";
             FooterText.Text = credit;
 
-            List<VM_Room> roomViewModels = rooms.Select(room => new VM_Room(room)).ToList();
+            List<VM_Room> roomViewModels = rooms.Select(room => new VM_Room(room, planLevelId)).ToList();
 
             foreach (VM_Room viewModel in roomViewModels)
             {
@@ -82,6 +93,7 @@ namespace Brand_25
                 bool newValue = clickedCheckBox.IsChecked == true;
                 foreach (Object item in RoomsDataGrid.SelectedItems)
                 {
+                    // Greyed-out rooms ignore this: VM_Room.IsSelected refuses to turn on for them.
                     if (item is VM_Room roomItem)
                     {
                         roomItem.IsSelected = newValue;

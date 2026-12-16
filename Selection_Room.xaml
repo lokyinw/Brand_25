@@ -113,6 +113,7 @@
 
                 <DataGridTextColumn Header="Number" Binding="{Binding Number}" Width="Auto"/>
                 <DataGridTextColumn Header="Name" Binding="{Binding Name}" Width="3*"/>
+                <DataGridTextColumn Header="Level" Binding="{Binding LevelName}" Width="*"/>
                 <DataGridTextColumn Header="Phase" Binding="{Binding PhaseName}" Width="*"/>
                 <DataGridTextColumn Header="Design Option" Binding="{Binding DesignOptionName}" Width="*"/>
 

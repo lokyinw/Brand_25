@@ -14,118 +14,83 @@ namespace Brand_25
     [Regeneration(RegenerationOption.Manual)]
     public class Room_CreateIntElev : IExternalCommand
     {
-        // Elevations take their room boundaries from the ACTIVE design option, so the active
-        // option must be the one the plan view shows. This compares the document's active
-        // option with the options the view shows and works out what, if anything, to tell
-        // the user.
-        //
-        // Result:
-        //  - CanContinue == false     the mismatch must be fixed first; Message says how, and
-        //                             the caller stops the command.
-        //  - CanContinue == true      Message is null (nothing to say) or a note about the
-        //                             active option. The caller shows it together with any
-        //                             skipped-room note, so there is only ONE dialog per run.
-        //
-        // Scenarios:
-        //  1. Project has no design options                                      -> silent.
-        //  2. Main Model active, view shows only primary options                 -> silent.
-        //  3. Primary option active and the view shows it                        -> silent.
-        //  4. Main Model active, view shows a non-primary option                 -> stop, switch to that option.
-        //  5. An option is active but the view shows a different one             -> stop, switch to what the view shows.
-        //  6. Non-primary option active and the view shows it                    -> note about crop regions.
-        //
-        // Rooms in OTHER design options the view shows are dealt with separately, in Execute.
-        private static (string Message, bool CanContinue) CheckActiveDesignOption(Document doc, HashSet<ElementId> visibleOptionIds)
+        // Name of the option set a design option belongs to, for messages. The set id comes
+        // from Room_Recentre.GetOptionSetId, which looks the built-in parameter up by name.
+        private static string GetOptionSetName(Document doc, DesignOption option)
         {
-            // Scenario 1
-            bool hasOptions = new FilteredElementCollector(doc)
-                .OfClass(typeof(DesignOption))
-                .GetElementCount() > 0;
-            if (!hasOptions) return (null, true);
+            return doc.GetElement(Room_Recentre.GetOptionSetId(option))?.Name ?? "Option Set";
+        }
 
-            ElementId activeId = DesignOption.GetActiveDesignOptionId(doc);   // InvalidElementId = Main Model
-            DesignOption active = activeId == ElementId.InvalidElementId
-                ? null
-                : doc.GetElement(activeId) as DesignOption;
+        // Ids of the rooms this view actually shows. A view-scoped collector only returns what
+        // the view displays, and that includes its design option settings (which the API cannot
+        // read directly), so a room in an option the view does not show is simply absent.
+        // Returns null when the result can't be relied on: nothing came back at all (for
+        // example the Rooms category is hidden) or the view can't be scoped. The caller then
+        // falls back to the option-level detection.
+        private static HashSet<ElementId> GetRoomIdsShownInView(Document doc, View view)
+        {
+            try
+            {
+                HashSet<ElementId> ids = new HashSet<ElementId>(
+                    new FilteredElementCollector(doc, view.Id)
+                        .OfCategory(BuiltInCategory.OST_Rooms)
+                        .WhereElementIsNotElementType()
+                        .ToElementIds());
+                return ids.Count > 0 ? ids : null;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
 
-            List<DesignOption> shownOptions = visibleOptionIds
+        // Lists rooms that sit in design options, grouped by option, e.g.
+        // "'Option 2' of set 'Layout' (4 rooms), 'Option 1' of set 'Finish' (1 room)".
+        // Main Model rooms are ignored. Returns null when there is nothing to list.
+        private static string FormatRoomsByOption(Document doc, IEnumerable<Room> rooms)
+        {
+            List<string> entries = rooms
+                .Where(r => r.DesignOption != null)
+                .GroupBy(r => r.DesignOption.Id)
+                .Select(g => (Option: g.First().DesignOption, Count: g.Count()))
+                .OrderBy(e => GetOptionSetName(doc, e.Option))
+                .ThenBy(e => e.Option.Name)
+                .Select(e => $"'{e.Option.Name}' of set '{GetOptionSetName(doc, e.Option)}' " +
+                             $"({e.Count} {(e.Count == 1 ? "room" : "rooms")})")
+                .ToList();
+
+            return entries.Count == 0 ? null : string.Join(", ", entries);
+        }
+
+        // What the view appears to show, for each option set that holds rooms, e.g.
+        // "set 'Layout': 'Option 1 (primary)'; set 'Finish': 'Option 2'". Option sets with no
+        // rooms are left out: what the view shows for them makes no difference to this command.
+        // Returns null when no option set holds rooms.
+        private static string DescribeShownOptions(Document doc, IEnumerable<Room> allRooms, HashSet<ElementId> shownOptionIds)
+        {
+            List<ElementId> setIdsWithRooms = allRooms
+                .Where(r => r.DesignOption != null)
+                .Select(r => Room_Recentre.GetOptionSetId(r.DesignOption))
+                .Distinct()
+                .ToList();
+            if (setIdsWithRooms.Count == 0) return null;
+
+            List<DesignOption> shown = shownOptionIds
                 .Select(id => doc.GetElement(id) as DesignOption)
                 .Where(o => o != null)
                 .ToList();
 
-            const string rule =
-                "\n\nElevations take their room boundaries from the active design option, " +
-                "so it has to be the one this view shows.";
-
-            // Main Model active
-            if (active == null)
+            List<string> parts = new List<string>();
+            foreach (ElementId setId in setIdsWithRooms)
             {
-                List<DesignOption> shownNonPrimary = shownOptions.Where(o => !o.IsPrimary).ToList();
-
-                // Scenario 2
-                if (shownNonPrimary.Count == 0) return (null, true);
-
-                // Scenario 4
-                string names = FormatOptionNames(shownNonPrimary);
-                string target = shownNonPrimary.Count == 1 ? names : "the option you need";
-                return ($"This view shows design {(shownNonPrimary.Count == 1 ? "option" : "options")} {names}, " +
-                        "but the active design option is the Main Model." + rule +
-                        $"\nSet the active design option to {target}, then run this command again.", false);
+                string setName = doc.GetElement(setId)?.Name ?? "Option Set";
+                List<string> shownInSet = shown
+                    .Where(o => Room_Recentre.GetOptionSetId(o) == setId)
+                    .Select(o => $"'{o.Name}'")
+                    .ToList();
+                parts.Add($"set '{setName}': " + (shownInSet.Count == 0 ? "none" : string.Join(", ", shownInSet)));
             }
-
-            // Scenario 5: an option is active, but the view shows something else
-            if (!visibleOptionIds.Contains(activeId))
-            {
-                string shownNames = shownOptions.Count == 0 ? "the Main Model" : FormatOptionNames(shownOptions);
-                string target = shownOptions.Count <= 1 ? shownNames : "the option you need";
-                return ($"This view shows {shownNames}, but the active design option is '{active.Name}'." + rule +
-                        $"\nSet the active design option to {target}, then run this command again.", false);
-            }
-
-            // Scenario 6: a non-primary option is active and the view shows it. The command
-            // works as usual, but the new elevations end up owned by that option, which
-            // affects their crop regions.
-            if (!active.IsPrimary)
-            {
-                return ($"The active design option is '{active.Name}', which is not a primary option." +
-                        "\n\nThe new elevations will be created inside this option. To edit an elevation's crop region " +
-                        $"later, make the Main Model the active design option and set that elevation's Visibility/Graphics " +
-                        $"> Design Options to show '{active.Name}'. " +
-                        "The crop heights are still fitted to each room as usual.", true);
-            }
-
-            // Scenario 3
-            return (null, true);
-        }
-
-        private static string FormatOptionNames(IEnumerable<DesignOption> options)
-        {
-            return string.Join(", ", options.Select(o => $"'{o.Name}'"));
-        }
-
-        // Lists the other design options the view shows whose rooms are skipped, with how many
-        // rooms each one holds, e.g. "'Option 1 (primary)' (4 rooms), 'Option 2' (no rooms)".
-        // Covers every option that has skipped rooms, plus any other NON-primary option the
-        // view shows even when it holds none, so the user hears about it either way.
-        // Returns null when there is nothing to report.
-        private static string FormatSkippedRooms(List<Room> skippedRooms, IEnumerable<DesignOption> otherNonPrimaryShown)
-        {
-            Dictionary<ElementId, (string Name, int Count)> entries = new Dictionary<ElementId, (string, int)>();
-
-            foreach (IGrouping<ElementId, Room> group in skippedRooms.GroupBy(r => r.DesignOption.Id))
-                entries[group.Key] = (group.First().DesignOption.Name, group.Count());
-
-            foreach (DesignOption option in otherNonPrimaryShown)
-                if (!entries.ContainsKey(option.Id))
-                    entries[option.Id] = (option.Name, 0);
-
-            if (entries.Count == 0) return null;
-
-            return string.Join(", ", entries.Values
-                .OrderBy(e => e.Name)
-                .Select(e => e.Count == 0
-                    ? $"'{e.Name}' (no rooms)"
-                    : $"'{e.Name}' ({e.Count} {(e.Count == 1 ? "room" : "rooms")})"));
+            return string.Join("; ", parts);
         }
 
         public Result Execute(ExternalCommandData commandData, ref string message, ElementSet elements)
@@ -133,44 +98,31 @@ namespace Brand_25
             UIApplication uiApp = commandData.Application;
             UIDocument uiDoc = uiApp.ActiveUIDocument;
             Document doc = uiDoc.Document;
-            string credit = "Last Modified by Lok on 2026-10-23. Beta 0.75";
+            string credit = "Last Modified by Lok on 2026-12-16. Beta 0.84";
 
             // Create a StringBuilder to log details
             StringBuilder log = new StringBuilder();
 
             try
             {
-                // Step 0: The active design option must be the one the plan view shows,
-                // otherwise the room boundaries (and so the elevations) would follow an
-                // option the user is not looking at. A mismatch stops the command.
+                // Step 0: the command only works from a floor plan. That plan is also the one
+                // the new elevations are created from, and its level decides which rooms can
+                // be selected.
                 View activeView = doc.ActiveView;
-                HashSet<ElementId> visibleDesignOptionIds = Room_Recentre.GetVisibleDesignOptionIds(doc, activeView);
-
-                var (designOptionNote, canContinue) = CheckActiveDesignOption(doc, visibleDesignOptionIds);
-                if (!canContinue)
+                if (!Room_Recentre.TryGetFloorPlanLevel(activeView, out ViewPlan planView, out Level planLevel))
                 {
-                    new WarningLarge("Active Design Option", designOptionNote, credit).ShowDialog();
+                    new WarningLarge("Open a Floor Plan",
+                        "This command can only be started from a floor plan (not a sheet, ceiling plan or elevation).\n\n" +
+                        "Open a floor plan and run it again.", credit).ShowDialog();
                     return Result.Cancelled;
                 }
 
-                // Step 0a: Collect the rooms and decide which ones are offered. Elevations are
-                // built in the ACTIVE design option, so only rooms of the Main Model and of the
-                // active option are offered. Rooms in any other option the view shows (primary
-                // options of other sets included) are skipped, so an elevation is never built
-                // on an option someone else may be working on.
-                List<Room> allRooms = new FilteredElementCollector(doc)
-                    .OfCategory(BuiltInCategory.OST_Rooms)
-                    .WhereElementIsNotElementType()
-                    .Cast<Room>()
-                    .ToList();
+                // Step 0a: what the project contains, and the active view's phase.
+                int phaseCount = doc.Phases.Size;
+                bool hasDesignOptions = new FilteredElementCollector(doc)
+                    .OfClass(typeof(DesignOption))
+                    .GetElementCount() > 0;
 
-                if (allRooms.Count == 0)
-                {
-                    new Warning("Oops...", "No rooms found in the project.", credit).ShowDialog();
-                    return Result.Cancelled;
-                }
-
-                // The active view's phase
                 Phase activePhase = null;
 
                 Parameter phaseParam = activeView.get_Parameter(BuiltInParameter.VIEW_PHASE);
@@ -190,76 +142,155 @@ namespace Brand_25
                         .FirstOrDefault();
                 }
 
+                // Step 0b: the active design option, and which of the two cases applies.
+                //  Case 1: Main Model or a primary option is active.
+                //          -> rooms of the Main Model and of ALL primary options are in scope.
+                //  Case 2: a secondary option is active.
+                //          -> only rooms of that secondary option are in scope.
+                // (A room in scope is only offered when the plan actually shows it - Step 0e.)
                 ElementId activeOptionId = DesignOption.GetActiveDesignOptionId(doc);   // InvalidElementId = Main Model
                 DesignOption activeOption = activeOptionId == ElementId.InvalidElementId
                     ? null
                     : doc.GetElement(activeOptionId) as DesignOption;
+                bool isCase2 = activeOption != null && !activeOption.IsPrimary;
 
-                // Rooms of the active phase that sit in the main model or in a design option the
-                // view shows (across all option sets). The phase is matched on the room's own
-                // phase (ROOM_PHASE, not CreatedPhaseId) by element id.
-                List<Room> shownRooms = allRooms
-                    .Where(r =>
-                        (activePhase == null ||
-                         r.get_Parameter(BuiltInParameter.ROOM_PHASE)?.AsElementId() == activePhase.Id) &&
-                        (r.DesignOption == null || visibleDesignOptionIds.Contains(r.DesignOption.Id)))
+                // Step 0c: what the view appears to show. The API cannot read a view's Design
+                // Options setting, so it is detected from the view's contents (see
+                // Room_Recentre.GetVisibleDesignOptionIds). Nothing here stops the command:
+                // which rooms are offered is decided by probing the rooms themselves (Step 0e),
+                // so a room the plan cannot show is never offered.
+                HashSet<ElementId> visibleDesignOptionIds = Room_Recentre.GetVisibleDesignOptionIds(doc, activeView);
+
+                // Step 0d: collect the rooms. Every level is listed, but rooms not on this
+                // plan's level are greyed out in the room window and cannot be selected.
+                List<Room> allRooms = new FilteredElementCollector(doc)
+                    .OfCategory(BuiltInCategory.OST_Rooms)
+                    .WhereElementIsNotElementType()
+                    .Cast<Room>()
                     .ToList();
 
-                // Offered: main model + the active option. Skipped: every other shown option.
-                List<Room> rooms = shownRooms
-                    .Where(r => r.DesignOption == null || r.DesignOption.Id == activeOptionId)
-                    .ToList();
-                List<Room> skippedRooms = shownRooms
-                    .Where(r => r.DesignOption != null && r.DesignOption.Id != activeOptionId)
-                    .ToList();
-
-                List<DesignOption> otherNonPrimaryShown = visibleDesignOptionIds
-                    .Select(id => doc.GetElement(id) as DesignOption)
-                    .Where(o => o != null && o.Id != activeOptionId && !o.IsPrimary)
-                    .ToList();
-
-                string skippedList = FormatSkippedRooms(skippedRooms, otherNonPrimaryShown);
-                string offeredScope = activeOption == null
-                    ? "the Main Model"
-                    : $"the Main Model and '{activeOption.Name}'";
-
-                if (rooms.Count == 0)
+                if (allRooms.Count == 0)
                 {
-                    string noRooms = activePhase != null
-                        ? $"No rooms found in {offeredScope} for phase '{activePhase.Name}'."
-                        : $"No rooms found in {offeredScope}.";
-
-                    if (skippedList != null)
-                    {
-                        new WarningLarge("Oops...",
-                            noRooms + "\n\nRooms in other design options shown by this view are skipped: " +
-                            skippedList + ".", credit).ShowDialog();
-                    }
-                    else
-                    {
-                        new Warning("Oops...", noRooms, credit).ShowDialog();
-                    }
+                    new Warning("Oops...", "No rooms found in the project.", credit).ShowDialog();
                     return Result.Cancelled;
                 }
 
-                // ONE dialog for everything worth saying: the note about a non-primary active
-                // option and/or the rooms being skipped. OK carries on, closing it cancels.
-                List<string> notes = new List<string>();
-                if (designOptionNote != null) notes.Add(designOptionNote);
-                if (skippedList != null)
+                // The phase is matched on the room's own phase (ROOM_PHASE, not CreatedPhaseId)
+                // by element id.
+                bool InPhase(Room r) =>
+                    activePhase == null ||
+                    r.get_Parameter(BuiltInParameter.ROOM_PHASE)?.AsElementId() == activePhase.Id;
+
+                // Case 1: Main Model rooms and rooms of every primary option.
+                // Case 2: rooms of the active secondary option only.
+                bool InScope(Room r) => isCase2
+                    ? r.DesignOption != null && r.DesignOption.Id == activeOptionId
+                    : r.DesignOption == null || r.DesignOption.IsPrimary;
+
+                // Step 0e: which rooms the plan really shows. Rooms of this level are probed one
+                // by one (null = can't tell). That evidence also corrects the detected options:
+                // an option with a room of this level in the view is shown, one whose rooms of
+                // this level are all missing from the view is not.
+                HashSet<ElementId> shownRoomIds = hasDesignOptions ? GetRoomIdsShownInView(doc, activeView) : null;
+
+                HashSet<ElementId> shownOptionIds = new HashSet<ElementId>(visibleDesignOptionIds);
+                if (shownRoomIds != null)
                 {
-                    notes.Add($"Rooms are only offered from {offeredScope}, because the elevations are built in the " +
-                              "active design option. This view also shows other design options, and their rooms are " +
-                              $"skipped: {skippedList}.");
+                    foreach (IGrouping<ElementId, Room> optionRooms in allRooms
+                        .Where(r => r.DesignOption != null && r.LevelId == planLevel.Id && InPhase(r))
+                        .GroupBy(r => r.DesignOption.Id))
+                    {
+                        if (optionRooms.Any(r => shownRoomIds.Contains(r.Id))) shownOptionIds.Add(optionRooms.Key);
+                        else shownOptionIds.Remove(optionRooms.Key);
+                    }
                 }
 
-                if (notes.Count > 0)
+                // Main Model rooms are always shown. A room of this level in a design option is
+                // shown when the probe found it; rooms of other levels (greyed out anyway) go by
+                // the option-level detection.
+                bool IsShownByView(Room r) =>
+                    r.DesignOption == null ||
+                    ((r.LevelId == planLevel.Id && shownRoomIds != null)
+                        ? shownRoomIds.Contains(r.Id)
+                        : shownOptionIds.Contains(r.DesignOption.Id));
+
+                List<Room> phaseRooms = allRooms.Where(InPhase).ToList();
+                List<Room> inScope = phaseRooms.Where(InScope).ToList();
+
+                // Offered: in scope AND shown by the plan.
+                List<Room> rooms = inScope.Where(IsShownByView).ToList();
+                // In scope on this level, but the plan does not show them: not offered.
+                List<Room> notShownRooms = inScope
+                    .Where(r => r.LevelId == planLevel.Id && !IsShownByView(r)).ToList();
+
+                string levelAndPhase = phaseCount > 1 && activePhase != null
+                    ? $"on level '{planLevel.Name}' in phase '{activePhase.Name}'"
+                    : $"on level '{planLevel.Name}'";
+
+                string scopeOfOptions = !hasDesignOptions
+                    ? ""
+                    : isCase2
+                        ? $"in '{activeOption.Name}' (option set '{GetOptionSetName(doc, activeOption)}') only"
+                        : "in the Main Model and all primary design options";
+
+                string detectedOptions = hasDesignOptions ? DescribeShownOptions(doc, allRooms, shownOptionIds) : null;
+                string notShownList = FormatRoomsByOption(doc, notShownRooms);
+
+                if (!rooms.Any(r => r.LevelId == planLevel.Id && r.Area > 0))
                 {
-                    bool? acknowledged = new WarningLarge("Active Design Option",
-                        string.Join("\n\n", notes) + "\n\nClick OK to carry on, or close this window to cancel.",
-                        credit).ShowDialog();
-                    if (acknowledged != true) return Result.Cancelled;
+                    string emptyMessage = $"No rooms found {levelAndPhase}" + (scopeOfOptions == "" ? "." : $" {scopeOfOptions}.");
+                    if (notShownList != null)
+                    {
+                        emptyMessage += $"\n\nThese rooms are in scope, but this view does not show them: {notShownList}.";
+                    }
+                    if (detectedOptions != null)
+                    {
+                        emptyMessage += $"\n\nThis view appears to show: {detectedOptions}.";
+                    }
+                    if (notShownList != null)
+                    {
+                        emptyMessage += "\n\nChange the active design option, or this view's Visibility/Graphics > Design Options " +
+                                        "setting, then run this command again.";
+                    }
+                    new WarningLarge("Oops...", emptyMessage, credit).ShowDialog();
+                    return Result.Cancelled;
                 }
+
+                // Step 0f: tell the user which rooms will be considered. ONE dialog, every run.
+                // OK carries on, closing it cancels. The ** pairs are bold (WarningLarge boldMarkup);
+                // the non-breaking spaces indent the three attribute lines.
+                const string indent = "\u00A0\u00A0\u00A0\u00A0\u00A0\u00A0";
+
+                List<string> lines = new List<string>
+                {
+                    "Only rooms visible in the active view with the following attributes will be considered:",
+                    "",
+                    $"{indent}**Level:** {planLevel.Name}",
+                    $"{indent}**Phase:** {activePhase?.Name ?? "-"}"
+                };
+                if (hasDesignOptions)
+                {
+                    lines.Add($"{indent}**Design Option(s):** " + (isCase2
+                        ? $"'{activeOption.Name}' (option set '{GetOptionSetName(doc, activeOption)}') only"
+                        : "Main Model and primary design options"));
+                }
+
+                lines.Add("");
+                lines.Add("Rooms on other levels are greyed out. Re-run the script on plans of other levels if needed.");
+
+                if (hasDesignOptions)
+                {
+                    lines.Add("");
+                    lines.Add("Reminder: Revit fits each new elevation's outline automatically, using the walls of all design options, " +
+                              "so check the outlines where options overlap.");
+                }
+
+                lines.Add("");
+                lines.Add("Click OK to carry on, or close this window to cancel.");
+
+                bool? acknowledged = new WarningLarge("Create Internal Elevations", string.Join("\n", lines), credit,
+                    boldMarkup: true).ShowDialog();
+                if (acknowledged != true) return Result.Cancelled;
 
                 // Step 1: Collect all elevation view family types
                 List<ViewFamilyType> elevViewTypes = new FilteredElementCollector(doc)
@@ -283,27 +314,15 @@ namespace Brand_25
                 }
                 ViewFamilyType selectedElevType = elevTypeWindow.SelectedElevType;
 
-                // Steps 3-5 (collecting the rooms, the phase, and the main model / active
-                // option filter) now run in Step 0a, so the user gets a single warning up front.
-                // `rooms` below holds only the rooms that are offered.
+                // `rooms` holds the rooms in scope (Step 0d); the window greys out the ones that
+                // are not on this plan's level.
 
                 // Show the room selection window
-                Selection_Room roomWindow = new Selection_Room(rooms, activePhase, visibleDesignOptionIds, credit);
+                Selection_Room roomWindow = new Selection_Room(rooms, activePhase, planLevel.Id, credit);
                 if (roomWindow.ShowDialog() != true || roomWindow.SelectedRooms == null || !roomWindow.SelectedRooms.Any())
                 {
                     return Result.Cancelled;
                 }
-
-                // Step 5.5: Build a lookup of (Level, Phase) -> matching floor plan view ONCE,
-                // instead of re-querying every ViewPlan in the document for every room.
-                Dictionary<(ElementId levelId, ElementId phaseId), ViewPlan> viewLookup =
-                    new FilteredElementCollector(doc)
-                        .OfClass(typeof(ViewPlan))
-                        .Cast<ViewPlan>()
-                        .Where(v => v.ViewType == ViewType.FloorPlan && !v.IsTemplate && v.GenLevel != null
-                                    && v.get_Parameter(BuiltInParameter.VIEW_PHASE) != null)
-                        .GroupBy(v => (v.GenLevel.Id, v.get_Parameter(BuiltInParameter.VIEW_PHASE).AsElementId()))
-                        .ToDictionary(g => g.Key, g => g.First());
 
                 // Step 6: Create internal elevations for selected rooms.
                 // Rooms are processed in batches, each in its own Transaction, instead of
@@ -368,7 +387,7 @@ namespace Brand_25
                             {
                                 log.AppendLine($"Processing Room: {room.Name} (ID: {room.Id})");
 
-                                int elevationsCreated = CreateElevationsForRoom(doc, room, selectedElevType, viewLookup, log, issues, cropAdjustQueue);
+                                int elevationsCreated = CreateElevationsForRoom(doc, room, selectedElevType, planView, log, issues, cropAdjustQueue);
                                 totalElevationsCreated += elevationsCreated;
 
                                 log.AppendLine($"Created {elevationsCreated} elevations for Room: {room.Name} (ID: {room.Id})");
@@ -459,17 +478,16 @@ namespace Brand_25
         }
 
         private int CreateElevationsForRoom(Document doc, Room room, ViewFamilyType elevationType,
-            Dictionary<(ElementId levelId, ElementId phaseId), ViewPlan> viewLookup, StringBuilder log, List<string> issues,
+            ViewPlan planView, StringBuilder log, List<string> issues,
             List<(ViewSection view, double topZ, double floorZ)> cropAdjustQueue)
         {
             int createdElevations = 0;
 
-            // Step 1: Find matching plan view for the room (O(1) dictionary lookup instead
-            // of a fresh document-wide FilteredElementCollector query per room).
-            ViewPlan matchingView = FindMatchingView(doc, room, viewLookup, log);
-            if (matchingView == null)
+            // Step 1: The elevations are created from the active floor plan. The room window
+            // only lets rooms on that plan's level be selected, so this is just a safeguard.
+            if (room.LevelId != planView.GenLevel?.Id)
             {
-                string issue = $"Room {room.Name} (ID: {room.Id}): No matching plan view found for the room.";
+                string issue = $"Room {room.Name} (ID: {room.Id}): The room is not on the level of the active floor plan.";
                 log.AppendLine($"Error: {issue}");
                 issues.Add(issue);
                 return 0;
@@ -573,12 +591,23 @@ namespace Brand_25
                     continue;
                 }
 
+                // Views are never assigned to a design option here. Markers are not supposed to
+                // belong to one, but if this one does the API cannot move it to the Main Model,
+                // so say so rather than leave it unnoticed.
+                if (marker.DesignOption != null)
+                {
+                    string issue = $"Room {room.Name} (ID: {room.Id}): The elevation marker belongs to design option " +
+                                   $"'{marker.DesignOption.Name}' and the API cannot move it to the Main Model.";
+                    log.AppendLine($"Warning: {issue}");
+                    issues.Add(issue);
+                }
+
                 // Step 6: Create a placeholder elevation at index 2 BEFORE rotating.
                 // A brand-new ElevationMarker apparently needs to already host at least
                 // one view for a subsequent rotation to actually take effect on views
                 // created afterward — rotating an empty marker doesn't stick. This view
                 // gets replaced with a correctly-oriented one once we've rotated.
-                ViewSection dummyElevation = marker.CreateElevation(doc, matchingView.Id, 2);
+                ViewSection dummyElevation = marker.CreateElevation(doc, planView.Id, 2);
                 if (dummyElevation == null)
                 {
                     string issue = $"Room {room.Name} (ID: {room.Id}): Failed to create dummy elevation.";
@@ -610,13 +639,14 @@ namespace Brand_25
 
                     try
                     {
-                        ViewSection elevationView = marker.CreateElevation(doc, matchingView.Id, elevationIndex);
+                        ViewSection elevationView = marker.CreateElevation(doc, planView.Id, elevationIndex);
                         if (elevationView != null)
                         {
                             createdElevationsInGroup++;
                             createdElevations++; // Increment the total counter
 
                             RenameElevation(elevationView, room, elevationNumber, issues);
+                            ClearVisibleInOption(elevationView, room, log, issues);
                             cropAdjustQueue.Add((elevationView, roomTopElevation, roomFloorElevation));
                         }
                     }
@@ -640,11 +670,12 @@ namespace Brand_25
                     // to delete the dummy and recreate index 2 directly.
                     doc.Delete(dummyElevation.Id);
 
-                    ViewSection realElevation = marker.CreateElevation(doc, matchingView.Id, 2);
+                    ViewSection realElevation = marker.CreateElevation(doc, planView.Id, 2);
                     if (realElevation != null)
                     {
                         createdElevations++; // Increment the total counter
                         RenameElevation(realElevation, room, elevationNumber, issues);
+                        ClearVisibleInOption(realElevation, room, log, issues);
                         cropAdjustQueue.Add((realElevation, roomTopElevation, roomFloorElevation));
                         elevationNumber++;
                     }
@@ -655,7 +686,7 @@ namespace Brand_25
                     // would leave the marker with zero hosted views. Create a second,
                     // temporary dummy at a different index first to keep the marker
                     // "alive" through the swap, then clean it up afterward.
-                    ViewSection dummyElevation2 = marker.CreateElevation(doc, matchingView.Id, 1);
+                    ViewSection dummyElevation2 = marker.CreateElevation(doc, planView.Id, 1);
                     if (dummyElevation2 == null)
                     {
                         string issue = $"Room {room.Name} (ID: {room.Id}): Failed to create second dummy elevation.";
@@ -666,11 +697,12 @@ namespace Brand_25
 
                     doc.Delete(dummyElevation.Id);
 
-                    ViewSection realElevation = marker.CreateElevation(doc, matchingView.Id, 2);
+                    ViewSection realElevation = marker.CreateElevation(doc, planView.Id, 2);
                     if (realElevation != null)
                     {
                         createdElevations++; // Increment the total counter
                         RenameElevation(realElevation, room, elevationNumber, issues);
+                        ClearVisibleInOption(realElevation, room, log, issues);
                         cropAdjustQueue.Add((realElevation, roomTopElevation, roomFloorElevation));
                         elevationNumber++;
                     }
@@ -837,6 +869,43 @@ namespace Brand_25
             }
         }
 
+        // An elevation created while a design option is being edited can come out with that option
+        // in its "Visible in Option" parameter, which ties it (and its marker) to the option so it
+        // is greyed out or unselectable from the Main Model. Reset the parameter to "All" so the
+        // elevation is not assigned to any option. The API can neither switch the active design
+        // option nor set a view's own Design Options visibility, so this parameter is the one
+        // link that can be changed from here.
+        private static void ClearVisibleInOption(ViewSection view, Room room, StringBuilder log, List<string> issues)
+        {
+            try
+            {
+                Parameter param = view.get_Parameter(BuiltInParameter.VIEWER_OPTION_VISIBILITY);
+                if (param == null || param.StorageType != StorageType.ElementId) return;   // nothing to reset
+
+                ElementId current = param.AsElementId();
+                if (current == null || current == ElementId.InvalidElementId) return;      // already "All"
+
+                string optionName = view.Document.GetElement(current)?.Name ?? "a design option";
+
+                if (param.IsReadOnly || !param.Set(ElementId.InvalidElementId))
+                {
+                    string issue = $"Room {room.Name} (ID: {room.Id}): View '{view.Name}' is set to be visible only in " +
+                                   $"'{optionName}' and the setting could not be reset to All.";
+                    log.AppendLine($"Warning: {issue}");
+                    issues.Add(issue);
+                    return;
+                }
+
+                log.AppendLine($"  View '{view.Name}': Visible in Option reset from '{optionName}' to All.");
+            }
+            catch (Exception ex)
+            {
+                string issue = $"Room {room.Name} (ID: {room.Id}): Could not reset Visible in Option on view '{view.Name}': {ex.Message}";
+                log.AppendLine($"Warning: {issue}");
+                issues.Add(issue);
+            }
+        }
+
         // Raises the crop shape's top to the room's ceiling elevation and lowers its
         // bottom to the room's floor elevation, while preserving the room-fitted outline
         // Revit auto-generates when an ElevationMarker is created inside a room.
@@ -906,36 +975,6 @@ namespace Brand_25
             {
                 log.AppendLine($"  Warning: Failed to adjust crop shape for view '{elevationView.Name}': {ex.Message}");
             }
-        }
-
-
-        private ViewPlan FindMatchingView(Document doc, Room room, Dictionary<(ElementId levelId, ElementId phaseId), ViewPlan> viewLookup, StringBuilder log)
-        {
-            ElementId phaseId = room.get_Parameter(BuiltInParameter.ROOM_PHASE).AsElementId();
-            Phase roomPhase = doc.GetElement(phaseId) as Phase;
-            if (roomPhase == null)
-            {
-                log.AppendLine("Error: Room does not have a valid phase.");
-                return null;
-            }
-
-            Level roomLevel = doc.GetElement(room.LevelId) as Level;
-            if (roomLevel == null)
-            {
-                log.AppendLine("Error: Room does not have a valid level.");
-                return null;
-            }
-
-            // Find the matching view via the pre-built lookup (O(1)) instead of
-            // re-scanning every ViewPlan in the document for each room.
-            viewLookup.TryGetValue((roomLevel.Id, phaseId), out ViewPlan matchingView);
-
-            if (matchingView == null)
-            {
-                log.AppendLine($"Error: No matching view found for Room {room.Name} (ID: {room.Id}).");
-            }
-
-            return matchingView;
         }
     }
 }

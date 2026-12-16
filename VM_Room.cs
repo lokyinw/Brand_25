@@ -21,7 +21,13 @@ namespace Brand_25
         public string DesignOptionName => GetDesignOptionParameterValue(Room);
         public bool IsUnbounded { get; }
         public bool IsUnplaced { get; }
-        public bool ShouldBeGrayedOut => IsUnbounded || IsUnplaced;
+        public string LevelName => GetLevelName(Room);
+
+        // True when a plan level was supplied and this room sits on a different one.
+        public bool IsOnOtherLevel { get; }
+
+        // Greyed-out rooms are still listed but can never be selected.
+        public bool ShouldBeGrayedOut => IsUnbounded || IsUnplaced || IsOnOtherLevel;
 
         private bool _isSelected;
         public bool IsSelected
@@ -29,15 +35,21 @@ namespace Brand_25
             get => _isSelected;
             set
             {
+                // A greyed-out room can never be selected, whatever calls this (the row's
+                // checkbox, a multi-row click, or code).
+                if (value && ShouldBeGrayedOut) return;
                 if (_isSelected == value) return;
                 _isSelected = value;
                 OnPropertyChanged();
             }
         }
 
-        public VM_Room(Room room)
+        // planLevelId: when supplied, rooms on any other level are greyed out (still shown,
+        // but not selectable). Leave it null to apply no level restriction.
+        public VM_Room(Room room, ElementId planLevelId = null)
         {
             Room = room;
+            IsOnOtherLevel = planLevelId != null && room.LevelId != planLevelId;
             double area = room.Area;
             bool hasLocationPoint = room.Location is LocationPoint;
             IsUnbounded = area == 0 && hasLocationPoint;
@@ -55,6 +67,11 @@ namespace Brand_25
                 }
             }
             return defaultValue;
+        }
+
+        private string GetLevelName(Room room)
+        {
+            return room.Document.GetElement(room.LevelId)?.Name ?? "None";
         }
 
         private string GetPhaseName(Room room)

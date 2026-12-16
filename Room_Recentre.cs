@@ -15,10 +15,21 @@ namespace Brand_25
         {
             UIDocument uidoc = commandData.Application.ActiveUIDocument;
             Document doc = uidoc.Document;
-            string credit = "Last Modified by Lok on 2026-10-22. Nightly 0.93";
+            string credit = "Last Modified by Lok on 2026-12-16. Nightly 0.94";
 
             try
             {
+                // The command works on the rooms of the active view's level and phase, so the
+                // active view has to be a floor plan.
+                View activeView = doc.ActiveView;
+                if (!TryGetFloorPlanLevel(activeView, out _, out Level planLevel))
+                {
+                    new WarningLarge("Open a Floor Plan",
+                        "This command can only be started from a floor plan (not a sheet, ceiling plan or elevation).\n\n" +
+                        "Open a floor plan and run it again.", credit).ShowDialog();
+                    return Result.Cancelled;
+                }
+
                 // Collect all rooms in the project
                 FilteredElementCollector collector = new FilteredElementCollector(doc)
                     .OfCategory(BuiltInCategory.OST_Rooms)
@@ -33,7 +44,6 @@ namespace Brand_25
                 }
 
                 // Get the current phase
-                View activeView = doc.ActiveView;
                 Phase activePhase = null;
 
                 Parameter phaseParam = activeView.get_Parameter(BuiltInParameter.VIEW_PHASE);
@@ -67,17 +77,19 @@ namespace Brand_25
                         (r.DesignOption == null || visibleDesignOptionIds.Contains(r.DesignOption.Id)))
                     .ToList();
 
-                if (rooms.Count == 0)
+                // Rooms on other levels are still listed (greyed out, not selectable), but at
+                // least one usable room has to sit on this plan's level.
+                if (!rooms.Any(r => r.LevelId == planLevel.Id && r.Area > 0))
                 {
                     string scope = activePhase != null
                         ? $"in phase '{activePhase.Name}' and the design options shown in this view"
                         : "in the design options shown in this view";
-                    new Warning("Oops...", $"No rooms found {scope}.", credit).ShowDialog();
+                    new Warning("Oops...", $"No rooms found on level '{planLevel.Name}' {scope}.", credit).ShowDialog();
                     return Result.Cancelled;
                 }
 
                 // Show the room selection window
-                Selection_Room roomSelectionWindow = new Selection_Room(rooms, activePhase, visibleDesignOptionIds, credit);
+                Selection_Room roomSelectionWindow = new Selection_Room(rooms, activePhase, visibleDesignOptionIds, credit, planLevel.Id);
                 bool? result = roomSelectionWindow.ShowDialog();
 
                 if (result != true || roomSelectionWindow.SelectedRooms == null || roomSelectionWindow.SelectedRooms.Count == 0)
@@ -154,6 +166,18 @@ namespace Brand_25
             }
         }
 
+        // True when the view is a floor plan with a level (not a sheet, ceiling plan, structural
+        // plan, area plan or elevation). internal because Room_CreateIntElev uses it too.
+        internal static bool TryGetFloorPlanLevel(View view, out ViewPlan plan, out Level level)
+        {
+            plan = view as ViewPlan;
+            level = null;
+            if (plan == null || plan.ViewType != ViewType.FloorPlan) return false;
+
+            level = plan.GenLevel;
+            return level != null;
+        }
+
         // Works out which design options the given view shows, across every option set.
         // The main model is not included: it is always visible, and rooms without a design
         // option are treated as main-model rooms by the caller.
@@ -224,7 +248,7 @@ namespace Brand_25
         // parameter. The enum member is looked up by name so a Revit version without it
         // still compiles; in that case every option falls into one group (InvalidElementId)
         // and the Automatic fallback treats all options as a single set.
-        private static ElementId GetOptionSetId(DesignOption option)
+        internal static ElementId GetOptionSetId(DesignOption option)
         {
             if (Enum.TryParse<BuiltInParameter>("OPTION_SET_ID", out BuiltInParameter bip))
             {

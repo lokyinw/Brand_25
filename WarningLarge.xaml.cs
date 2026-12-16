@@ -23,12 +23,14 @@ namespace Brand_25
         // revealPath: optional file or folder to reveal via the "Log Folder"
         // button. Leave it null (the default) and the button stays hidden — existing
         // calls elsewhere in the codebase are unaffected.
+        // boldMarkup: opt-in. When true, text between a pair of ** is shown in bold, e.g.
+        // "**Level:** Level 1". Off by default so existing messages are shown exactly as given.
         public WarningLarge(string title, string message, string footerText = "Default Warning",
-                             double messageFontSize = 20, string revealPath = null)
+                             double messageFontSize = 20, string revealPath = null, bool boldMarkup = false)
         {
             InitializeComponent();
             MessageText.FontSize = messageFontSize;
-            SetMessage(message);
+            SetMessage(message, boldMarkup);
             TitleText.Text = title;
             FooterText.Text = footerText;
             _revealPath = revealPath;
@@ -47,10 +49,25 @@ namespace Brand_25
         // consistency with the constructor's font-size override — the reveal path
         // itself is never shown in the dialog body; the "Log Folder" button is the
         // only way to reach it.
-        private void SetMessage(string message)
+        private void SetMessage(string message, bool boldMarkup)
         {
             MessageText.Inlines.Clear();
-            MessageText.Inlines.Add(new Run(message));
+
+            if (!boldMarkup)
+            {
+                MessageText.Inlines.Add(new Run(message));
+                return;
+            }
+
+            // Every second piece between the ** markers is bold.
+            string[] pieces = message.Split(new[] { "**" }, StringSplitOptions.None);
+            for (int i = 0; i < pieces.Length; i++)
+            {
+                if (pieces[i].Length == 0) continue;
+                Run run = new Run(pieces[i]);
+                if (i % 2 == 1) run.FontWeight = FontWeights.Bold;
+                MessageText.Inlines.Add(run);
+            }
         }
 
         private BitmapImage LoadEmbeddedImage(string imageName)
