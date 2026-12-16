@@ -17,6 +17,9 @@ namespace Brand_25
     // finds, for every elevation, the room at the elevation marker's location and rebuilds the
     // name as "{room number} {room name} - {n}", keeping the existing " - {n}" suffix.
     //
+    // The view's "Title on Sheet" is set from the same room, as "{room number} {room name}"
+    // (no " - {n}"), the same text Elev_PlaceOnSheets writes when it puts the views on sheets.
+    //
     // Only elevations whose current name ends in " - {digits}" are touched, so elevations
     // made some other way (window elevations, exterior elevations, ...) are left alone.
     [Transaction(TransactionMode.Manual)]
@@ -30,11 +33,26 @@ namespace Brand_25
             public ElementId PhaseId;
         }
 
+        // One elevation marker, the elevations on it, and the room its position falls in.
+        private class MarkerEntry
+        {
+            public ElevationMarker Marker;
+            public List<ViewSection> Views;
+            public Room Room;           // null = the marker's position is not in any room
+            public string Source;       // which position found it
+        }
+
         private class RenamePlan
         {
             public ViewSection View;
             public string OldName;
             public string NewName;
+            public bool NameChanged;
+            public string Change;       // which part of the room data changed (for the log)
+            public string OldTitle;     // "Title on Sheet" before
+            public string NewTitle;
+            public bool TitleChanged;
+            public bool Blocked;    // rename refused or failed: the title is left alone too
             public string Source;   // which position located the room (for the log)
         }
 
@@ -46,7 +64,7 @@ namespace Brand_25
             UIApplication uiApp = commandData.Application;
             UIDocument uiDoc = uiApp.ActiveUIDocument;
             Document doc = uiDoc.Document;
-            string credit = "Last Modified by Lok on 2026-10-22. Beta 0.3";
+            string credit = "Last Modified by Lok on 2026-12-16. Beta 0.6";
 
             List<string> log = new List<string>
             {
@@ -55,6 +73,7 @@ namespace Brand_25
             };
             int issueCount = 0;
             int renamed = 0;
+            int titlesUpdated = 0;
             int unchanged = 0;
             int considered = 0;
             string fatalError = null;
@@ -94,6 +113,9 @@ namespace Brand_25
                     .ToList();
                 log.Add($"[Info] Elevation markers found: {markers.Count}");
 
+                // Step 1: for every marker, the room its position falls in (one answer per marker,
+                // shared by all the elevations on it).
+                List<MarkerEntry> entries = new List<MarkerEntry>();
                 foreach (ElevationMarker marker in markers)
                 {
                     // The views this marker hosts (up to 4, one per index).
@@ -115,83 +137,129 @@ namespace Brand_25
                     // Only elevations that carry the " - n" suffix are ours to rename.
                     List<ViewSection> candidates = hosted.Where(v => SuffixPattern.IsMatch(v.Name)).ToList();
                     if (candidates.Count == 0) continue;
+                    considered += candidates.Count;
 
-                    foreach (ViewSection view in candidates)
+                    ViewSection first = candidates[0];
+
+                    // Phase the rooms are matched on: the elevation's own, falling back to the plan's.
+                    ElementId phaseId = first.get_Parameter(BuiltInParameter.VIEW_PHASE)?.AsElementId()
+                                        ?? ElementId.InvalidElementId;
+
+                    // The plan the elevation was made from gives the level (and a fallback phase).
+                    ViewPlan hostPlan = FindHostPlan(doc, marker, phaseId, plansByMarker);
+                    if (phaseId == ElementId.InvalidElementId && hostPlan != null)
+                        phaseId = hostPlan.get_Parameter(BuiltInParameter.VIEW_PHASE)?.AsElementId()
+                                  ?? ElementId.InvalidElementId;
+
+                    // Level: from the host plan, else from the elevation's "Associated Level".
+                    // If neither works the room is matched on position alone (see FindRoomAtPoint).
+                    Level level = hostPlan?.GenLevel ?? FindLevelFromAssociatedLevel(doc, first);
+
+                    if (!markerInfoLogged)
                     {
-                        considered++;
+                        // What the API actually gives for a marker in this model, for the first one only.
+                        markerInfoLogged = true;
+                        log.Add($"[Info] First marker (Id {marker.Id.Value}): Location is " +
+                                $"{(marker.Location == null ? "null" : marker.Location.GetType().Name)}, " +
+                                $"owner view {(marker.OwnerViewId == ElementId.InvalidElementId ? "none" : "set")}, " +
+                                $"host plan {(hostPlan != null ? "'" + hostPlan.Name + "'" : "not found")}, " +
+                                $"level {(level != null ? "'" + level.Name + "'" : "not found")}");
+                    }
 
-                        // Phase the rooms are matched on: the elevation's own, falling back to the plan's.
-                        ElementId phaseId = view.get_Parameter(BuiltInParameter.VIEW_PHASE)?.AsElementId()
-                                            ?? ElementId.InvalidElementId;
+                    if (level == null) levelUnknown++;
 
-                        // The plan the elevation was made from gives the level (and a fallback phase).
-                        ViewPlan hostPlan = FindHostPlan(doc, marker, phaseId, plansByMarker);
-                        if (phaseId == ElementId.InvalidElementId && hostPlan != null)
-                            phaseId = hostPlan.get_Parameter(BuiltInParameter.VIEW_PHASE)?.AsElementId()
-                                      ?? ElementId.InvalidElementId;
-
-                        // Level: from the host plan, else from the elevation's "Associated Level".
-                        // If neither works the room is matched on position alone (see FindRoomAtPoint).
-                        Level level = hostPlan?.GenLevel ?? FindLevelFromAssociatedLevel(doc, view);
-
-                        if (!markerInfoLogged)
+                    MarkerEntry entry = new MarkerEntry { Marker = marker, Views = candidates };
+                    List<string> attempts = new List<string>();
+                    foreach ((string source, XYZ point) in GetMarkerPoints(marker, hostPlan))
+                    {
+                        Room hit = FindRoomAtPoint(doc, rooms, point, level, phaseId, first,
+                                                   out string problem, out string diag);
+                        if (hit != null)
                         {
-                            // What the API actually gives for a marker in this model, for the first one only.
-                            markerInfoLogged = true;
-                            log.Add($"[Info] First marker (Id {marker.Id.Value}): Location is " +
-                                    $"{(marker.Location == null ? "null" : marker.Location.GetType().Name)}, " +
-                                    $"owner view {(marker.OwnerViewId == ElementId.InvalidElementId ? "none" : "set")}, " +
-                                    $"host plan {(hostPlan != null ? "'" + hostPlan.Name + "'" : "not found")}, " +
-                                    $"level {(level != null ? "'" + level.Name + "'" : "not found")}");
+                            entry.Room = hit;
+                            entry.Source = source;
+                            break;
+                        }
+                        attempts.Add($"{source} ({point.X:0.0}, {point.Y:0.0}) ft: {problem} [{diag}]");
+                    }
+                    entries.Add(entry);
+
+                    string viewList = string.Join(", ", candidates.Select(v => $"'{v.Name}'"));
+                    log.Add(entry.Room != null
+                        ? $"[Marker] Id {marker.Id.Value} ({viewList}): position is in room '{BuildTitle(entry.Room)}' (via {entry.Source})"
+                        : $"[Marker] Id {marker.Id.Value} ({viewList}): position is not in any usable room - " +
+                          (attempts.Count > 0 ? string.Join(" | ", attempts) : "no position available"));
+                }
+
+                // Step 2: the room for each elevation. All elevations of a room share one answer
+                // (looked up once per old "{number} {name}"), see ResolveRoom.
+                Dictionary<string, (Room room, string source, string problem)> resolved =
+                    new Dictionary<string, (Room, string, string)>();
+
+                foreach (MarkerEntry entry in entries)
+                {
+                    foreach (ViewSection view in entry.Views)
+                    {
+                        string baseName = SuffixPattern.Replace(view.Name, "");
+                        if (!resolved.TryGetValue(baseName, out var answer))
+                        {
+                            Room r = ResolveRoom(baseName, entries, rooms, out string src, out string prob);
+                            answer = (r, src, prob);
+                            resolved[baseName] = answer;
+                            if (r != null && src != null && src.StartsWith("note:"))
+                                log.Add($"[Note] '{baseName}': {src.Substring(5).Trim()}");
                         }
 
-                        // Candidate positions (X/Y only - Z is matched against each room itself), most
-                        // trustworthy first. The first one that lands in a room is used.
-                        List<(string source, XYZ point)> points = GetMarkerPoints(marker, view, hostPlan);
-
-                        if (points.Count == 0)
-                        {
-                            issueCount++;
-                            log.Add($"[Issue] '{view.Name}' (Id {view.Id.Value}): cannot work out the marker's location - not renamed");
-                            continue;
-                        }
-
-                        if (level == null) levelUnknown++;
-
-                        Room room = null;
-                        string usedSource = null;
-                        List<string> attempts = new List<string>();
-                        foreach ((string source, XYZ point) in points)
-                        {
-                            Room hit = FindRoomAtPoint(doc, rooms, point, level, phaseId, view,
-                                                       out string problem, out string diag);
-                            if (hit != null)
-                            {
-                                room = hit;
-                                usedSource = source;
-                                break;
-                            }
-                            attempts.Add($"{source} ({point.X:0.0}, {point.Y:0.0}) ft: {problem} [{diag}]");
-                        }
-
+                        Room room = answer.room;
                         if (room == null)
                         {
                             issueCount++;
-                            log.Add($"[Issue] '{view.Name}' (Id {view.Id.Value}): no room found - " +
-                                    string.Join(" | ", attempts) + " - not renamed");
+                            log.Add($"[Issue] '{view.Name}' (Id {view.Id.Value}): {answer.problem} - not renamed, title not changed");
                             continue;
                         }
+                        string usedSource = answer.source != null && answer.source.StartsWith("note:") ? "existing name" : answer.source;
 
                         string suffix = SuffixPattern.Match(view.Name).Groups[1].Value;
                         string newName = BuildName(room, suffix);
 
-                        if (newName == view.Name)
+                        // "Title on Sheet" follows the room too, whether or not the name changes
+                        // (names renamed by an earlier version may still have a stale title).
+                        string newTitle = BuildTitle(room);
+                        Parameter titleParam = view.get_Parameter(BuiltInParameter.VIEW_DESCRIPTION);
+                        string oldTitle = titleParam?.AsString() ?? "";
+
+                        bool nameChanged = newName != view.Name;
+                        bool titleChanged = titleParam != null && !titleParam.IsReadOnly && newTitle != oldTitle;
+
+                        if (titleParam == null)
+                        {
+                            issueCount++;
+                            log.Add($"[Issue] '{view.Name}' (Id {view.Id.Value}): has no 'Title on Sheet' parameter - title not updated");
+                        }
+                        else if (titleParam.IsReadOnly)
+                        {
+                            issueCount++;
+                            log.Add($"[Issue] '{view.Name}' (Id {view.Id.Value}): 'Title on Sheet' is read-only (view template?) - title not updated");
+                        }
+
+                        if (!nameChanged && !titleChanged)
                         {
                             unchanged++;
                             continue;
                         }
 
-                        plans.Add(new RenamePlan { View = view, OldName = view.Name, NewName = newName, Source = usedSource });
+                        plans.Add(new RenamePlan
+                        {
+                            View = view,
+                            OldName = view.Name,
+                            NewName = newName,
+                            NameChanged = nameChanged,
+                            Change = DescribeChange(view.Name, room),
+                            OldTitle = oldTitle,
+                            NewTitle = newTitle,
+                            TitleChanged = titleChanged,
+                            Source = usedSource
+                        });
                     }
                 }
 
@@ -201,16 +269,59 @@ namespace Brand_25
                             "their rooms were matched on position alone.");
                 }
 
+                // View names must be unique (within a view type). Work out up front which new names
+                // would clash, so those views are left as they are and reported, instead of
+                // Revit throwing "Name must be unique" in the middle of the rename.
+                List<RenamePlan> toRename = plans.Where(p => p.NameChanged).ToList();
+                if (toRename.Count > 0)
+                {
+                    // Names held by views that are NOT being renamed (those being renamed are
+                    // parked on a temporary name first, so their old names are free).
+                    HashSet<ElementId> renamingIds = new HashSet<ElementId>(toRename.Select(p => p.View.Id));
+                    Dictionary<(ViewType, string), View> taken = new Dictionary<(ViewType, string), View>();
+                    foreach (View other in new FilteredElementCollector(doc).OfClass(typeof(View)).Cast<View>())
+                    {
+                        if (other.IsTemplate || renamingIds.Contains(other.Id)) continue;
+                        taken[(other.ViewType, other.Name)] = other;
+                    }
+
+                    // Two views that would get the same new name (same room, same number after the dash).
+                    foreach (IGrouping<(ViewType, string), RenamePlan> clashing in
+                             toRename.GroupBy(x => (x.View.ViewType, x.NewName)).Where(g => g.Count() > 1))
+                    {
+                        foreach (RenamePlan member in clashing) { member.NameChanged = false; member.Blocked = true; }
+                        issueCount++;
+                        log.Add($"[Issue] {string.Join(", ", clashing.Select(m => $"'{m.OldName}'"))} would all be renamed to " +
+                                $"'{clashing.Key.Item2}' (same room, same number after the dash) - none of them renamed");
+                    }
+
+                    // A new name already used by another view.
+                    foreach (RenamePlan candidate in toRename.Where(x => x.NameChanged))
+                    {
+                        if (taken.TryGetValue((candidate.View.ViewType, candidate.NewName), out View holder))
+                        {
+                            candidate.NameChanged = false;
+                            candidate.Blocked = true;
+                            issueCount++;
+                            log.Add($"[Issue] '{candidate.OldName}': cannot be renamed to '{candidate.NewName}' - that name is already used by " +
+                                    $"another view (Id {holder.Id.Value})");
+                        }
+                    }
+                }
+
                 if (plans.Count > 0)
                 {
                     using (Transaction tx = new Transaction(doc, "LW_Rename Elevations"))
                     {
                         tx.Start();
 
+                        // Only the views whose name actually changes go through the name passes.
+                        List<RenamePlan> renamePlans = plans.Where(p => p.NameChanged).ToList();
+
                         // Pass 1: park every view on a temporary unique name. View names must be
                         // unique, so without this, two rooms swapping numbers (101 <-> 102) would
                         // collide halfway through.
-                        foreach (RenamePlan plan in plans)
+                        foreach (RenamePlan plan in renamePlans)
                         {
                             try
                             {
@@ -221,17 +332,18 @@ namespace Brand_25
                                 issueCount++;
                                 log.Add($"[Issue] '{plan.OldName}': could not be renamed ({ex.Message})");
                                 plan.NewName = null;
+                                plan.Blocked = true;
                             }
                         }
 
                         // Pass 2: the real names.
-                        foreach (RenamePlan plan in plans.Where(p => p.NewName != null))
+                        foreach (RenamePlan plan in renamePlans.Where(p => p.NewName != null))
                         {
                             try
                             {
                                 plan.View.Name = plan.NewName;
                                 renamed++;
-                                log.Add($"[Renamed] '{plan.OldName}' -> '{plan.NewName}' (room found via {plan.Source})");
+                                log.Add($"[Renamed] '{plan.OldName}' -> '{plan.NewName}' ({plan.Change}; room found via {plan.Source})");
                             }
                             catch (Exception ex)
                             {
@@ -240,11 +352,12 @@ namespace Brand_25
                                 issueCount++;
                                 log.Add($"[Issue] '{plan.OldName}': could not be renamed to '{plan.NewName}' ({ex.Message})");
                                 plan.NewName = null;
+                                plan.Blocked = true;
                             }
                         }
 
                         // Put back the original name on anything that failed pass 2.
-                        foreach (RenamePlan plan in plans.Where(p => p.NewName == null))
+                        foreach (RenamePlan plan in renamePlans.Where(p => p.NewName == null))
                         {
                             try
                             {
@@ -257,12 +370,39 @@ namespace Brand_25
                             }
                         }
 
+                        // Pass 3: "Title on Sheet", from the same room as the name. Skipped for any view
+                        // whose rename was refused or failed, so a title is never written from a
+                        // room the name could not follow.
+                        foreach (RenamePlan plan in plans.Where(p => p.TitleChanged && !p.Blocked))
+                        {
+                            try
+                            {
+                                Parameter titleParam = plan.View.get_Parameter(BuiltInParameter.VIEW_DESCRIPTION);
+                                if (titleParam != null && titleParam.Set(plan.NewTitle))
+                                {
+                                    titlesUpdated++;
+                                    log.Add($"[Title] '{plan.OldName}': '{plan.OldTitle}' -> '{plan.NewTitle}'");
+                                }
+                                else
+                                {
+                                    issueCount++;
+                                    log.Add($"[Issue] '{plan.OldName}': 'Title on Sheet' could not be set to '{plan.NewTitle}'");
+                                }
+                            }
+                            catch (Exception ex)
+                            {
+                                issueCount++;
+                                log.Add($"[Issue] '{plan.OldName}': 'Title on Sheet' could not be set to '{plan.NewTitle}' ({ex.Message})");
+                            }
+                        }
+
                         TransactionStatus status = tx.Commit();
                         if (status != TransactionStatus.Committed)
                         {
                             issueCount++;
                             renamed = 0;
-                            log.Add($"[Issue] Transaction did not commit (status: {status}) - nothing was renamed");
+                            titlesUpdated = 0;
+                            log.Add($"[Issue] Transaction did not commit (status: {status}) - nothing was changed");
                         }
                     }
                 }
@@ -272,11 +412,11 @@ namespace Brand_25
                 fatalError = ex.Message;
                 issueCount++;
                 log.Add($"[Fatal] {ex.GetType().Name}: {ex.Message}");
-                log.Add("[Fatal] The transaction was rolled back - nothing was renamed.");
+                log.Add("[Fatal] The transaction was rolled back - nothing was changed.");
             }
 
             log.Add("");
-            log.Add($"[Summary] Elevations checked: {considered}, renamed: {renamed}, already up to date: {unchanged}, issues: {issueCount}");
+            log.Add($"[Summary] Elevations checked: {considered}, renamed: {renamed}, titles updated: {titlesUpdated}, already up to date: {unchanged}, issues: {issueCount}");
 
             string logPath = Path.Combine(Path.GetTempPath(), $"Elev_RenameFromRoom_Log_{DateTime.Now:yyyyMMdd_HHmmss}.txt");
             string logWriteError = null;
@@ -294,11 +434,11 @@ namespace Brand_25
 
             string summary;
             if (fatalError != null)
-                summary = "The run failed and was rolled back. Nothing was renamed.\n";
+                summary = "The run failed and was rolled back. Nothing was changed.\n";
             else if (considered == 0)
                 summary = "No internal elevation views found.\n(Names must end in \" - 1\", \" - 2\", ...)\n";
             else
-                summary = $"{renamed} elevations renamed\n{unchanged} already up to date\n";
+                summary = $"{renamed} elevations renamed\n{titlesUpdated} titles on sheet updated\n{unchanged} already up to date\n";
 
             summary += (hasIssues ? $"{issueCount} issues founded - see log\n" : "") +
                        (logWriteError != null ? $"Log FAILED to write: {logWriteError}" : "");
@@ -314,12 +454,36 @@ namespace Brand_25
             return Result.Succeeded;
         }
 
-        // "{room number} {room name} - {n}", the same pattern Room_CreateIntElev uses.
-        private static string BuildName(Room room, string suffix)
+        // "{room number} {room name}", the text Elev_PlaceOnSheets writes into "Title on Sheet".
+        private static string BuildTitle(Room room)
         {
             Parameter nameParam = room.get_Parameter(BuiltInParameter.ROOM_NAME);
             string roomName = nameParam != null && nameParam.HasValue ? nameParam.AsString() : "No Room Name";
-            return $"{room.Number} {roomName} - {suffix}";
+            return $"{room.Number} {roomName}";
+        }
+
+        // Which part of the room's data differs from the elevation's current name, for the log.
+        // The name is rebuilt from BOTH the room's number and its name every run, so a change to
+        // either one (or both) is picked up.
+        private static string DescribeChange(string currentName, Room room)
+        {
+            Parameter nameParam = room.get_Parameter(BuiltInParameter.ROOM_NAME);
+            string roomName = nameParam != null && nameParam.HasValue ? nameParam.AsString() : "No Room Name";
+
+            string currentBase = SuffixPattern.Replace(currentName, "");
+            bool numberSame = currentBase.StartsWith(room.Number + " ");
+            bool nameSame = currentBase.EndsWith(" " + roomName);
+
+            if (numberSame && nameSame) return "name tidied";
+            if (numberSame) return "room name changed";
+            if (nameSame) return "room number changed";
+            return "room number and name changed";
+        }
+
+        // "{room number} {room name} - {n}", the same pattern Room_CreateIntElev uses.
+        private static string BuildName(Room room, string suffix)
+        {
+            return $"{BuildTitle(room)} - {suffix}";
         }
 
         // marker id -> the plan views it shows up in, found by asking each plan which elevation
@@ -389,14 +553,91 @@ namespace Brand_25
                 .FirstOrDefault(l => l.Name == levelName);
         }
 
+        // Decides the room for the elevations whose old name is "{baseName} - n".
+        //  - Geometry: the rooms the markers of those elevations sit in; the room most markers
+        //    agree on wins, and a tie is not guessed.
+        //  - Name: a room whose current "{number} {name}" equals the old name. The elevation is
+        //    then already right; it is kept with that room even if the marker sits in a
+        //    neighbouring (small) room, because only a renamed room leaves a name that matches
+        //    no room.
+        // source starts with "note:" when the log should mention how the choice was made.
+        private static Room ResolveRoom(string baseName, List<MarkerEntry> entries, List<RoomInfo> rooms,
+                                        out string source, out string problem)
+        {
+            source = null;
+            problem = null;
+
+            List<MarkerEntry> voters = entries
+                .Where(e => e.Views.Any(v => SuffixPattern.Replace(v.Name, "") == baseName))
+                .ToList();
+            List<IGrouping<ElementId, MarkerEntry>> votes = voters
+                .Where(e => e.Room != null)
+                .GroupBy(e => e.Room.Id)
+                .OrderByDescending(g => g.Count())
+                .ToList();
+
+            Room geometry = null;
+            string geometryProblem = null;
+            string geometrySource = null;
+            if (votes.Count == 0)
+            {
+                geometryProblem = "the elevation marker's position is not in any room";
+            }
+            else if (votes.Count > 1 && votes[0].Count() == votes[1].Count())
+            {
+                geometryProblem = "the markers of this room's elevations sit in different rooms (" +
+                                  string.Join(", ", votes.Select(g => $"'{BuildTitle(g.First().Room)}'")) +
+                                  ") and cannot be told apart";
+            }
+            else
+            {
+                geometry = votes[0].First().Room;
+                geometrySource = votes[0].First().Source;
+            }
+
+            List<Room> byName = rooms.Select(r => r.Room).Where(r => BuildTitle(r) == baseName).ToList();
+
+            if (byName.Count == 1)
+            {
+                Room named = byName[0];
+                if (geometry == null || geometry.Id == named.Id)
+                {
+                    // Name and position agree, or the position gave nothing: nothing to report.
+                    source = geometrySource ?? "existing name";
+                    return named;
+                }
+                source = $"note:the old name matches room '{BuildTitle(named)}' but the marker sits in '{BuildTitle(geometry)}' - kept with '{BuildTitle(named)}'";
+                return named;
+            }
+
+            if (byName.Count > 1)
+            {
+                if (geometry != null && byName.Any(r => r.Id == geometry.Id))
+                {
+                    source = geometrySource;
+                    return geometry;
+                }
+                problem = "more than one room is called '" + baseName + "' and the marker position does not tell which";
+                return null;
+            }
+
+            // No room has the old name any more (number or name changed): go by position.
+            if (geometry != null)
+            {
+                source = geometrySource;
+                return geometry;
+            }
+            problem = geometryProblem;
+            return null;
+        }
+
         // Candidate positions for the marker, most trustworthy first (only X/Y are used later):
         //  1. the marker's own location point;
-        //  2. the centre of the marker's bounding box in its host plan (the symbol is a few
-        //     hundred mm across, so this stays well inside the room it was placed in);
-        //  3. the centre of the elevation's crop box, i.e. the middle of what it looks at;
-        //  4. the elevation view's origin (last, because it may sit on the view plane at a wall).
-        // A position only counts when it lands in a room, so an unusable one is just skipped.
-        private static List<(string source, XYZ point)> GetMarkerPoints(ElevationMarker marker, ViewSection view, ViewPlan hostPlan)
+        //  2. the centre of the marker's bounding box in its host plan.
+        // Positions taken from the elevation view (crop box centre, view origin) are NOT used:
+        // they look into the room from a wall, not at where the marker is, and can land in a
+        // neighbouring room. A position only counts when it lands in a room.
+        private static List<(string source, XYZ point)> GetMarkerPoints(ElevationMarker marker, ViewPlan hostPlan)
         {
             List<(string source, XYZ point)> points = new List<(string source, XYZ point)>();
 
@@ -411,29 +652,7 @@ namespace Brand_25
             }
             catch (Exception)
             {
-                // not available for this marker - try the next source
-            }
-
-            try
-            {
-                BoundingBoxXYZ crop = view.CropBox;
-                if (crop != null && crop.Transform != null)
-                    points.Add(("crop box centre", crop.Transform.OfPoint((crop.Min + crop.Max) * 0.5)));
-            }
-            catch (Exception)
-            {
-                // not available for this view - try the next source
-            }
-
-            try
-            {
-                XYZ origin = view.Origin;
-                if (origin != null)
-                    points.Add(("elevation view origin", origin));
-            }
-            catch (Exception)
-            {
-                // not available for this view
+                // not available for this marker
             }
 
             return points;
