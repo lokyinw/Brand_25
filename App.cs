@@ -171,6 +171,12 @@ namespace Brand_25
 
 
 
+            RibbonPanel panelSimon = application.CreateRibbonPanel(tabName, "Simon");
+            PushButtonData btnDataS1 = new PushButtonData("btns1", "Erase\nDemolished", Assembly.GetExecutingAssembly().Location, "Brand_25.Phase_EraseDemolished");
+            btnDataS1.LargeImage = LoadEmbeddedImage("Brand_25.Resources.Images.Placeholder_32.png"); // swap for a real icon
+            btnDataS1.ToolTip = "Permanently delete the elements demolished in the phase(s) you choose, with a preview before deleting and a log.";
+            panelSimon.AddItem(btnDataS1);
+
             // CurrentButton can only be set while IsSynchronizedWithCurrentItem stays true
             // (Revit throws InvalidOperationException otherwise). Leaving it at its default
             // (true) still lets us override the icon manually after each command runs —
